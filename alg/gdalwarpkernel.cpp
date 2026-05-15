@@ -4086,6 +4086,90 @@ static bool GWKResample(const GDALWarpKernel *poWK, int iBand, double dfSrcX,
     GPtrDiff_t iRowOffset =
         iSrcOffset + static_cast<GPtrDiff_t>(j - 1) * nSrcXSize + iMin;
 
+    if (poWK->eResample == GRA_Bilinear &&
+        poWK->eWorkingDataType == GDT_UInt8 && !poWK->panUnifiedSrcValid &&
+        !poWK->papanBandSrcValid && poWK->pafUnifiedSrcDensity &&
+        padfRowDensity)
+    {
+        // Optimization for Byte data with a unified density mask, such as an
+        // alpha band, and no additional validity masks.
+        const GByte *const pSrc =
+            reinterpret_cast<const GByte *>(poWK->papabySrcImage[iBand]);
+        const float *const pafDensity = poWK->pafUnifiedSrcDensity;
+        const auto GetBilinearWeight = [](double dfX)
+        {
+            const double dfAbsX = fabs(dfX);
+            return dfAbsX <= 1.0 ? 1.0 - dfAbsX : 0.0;
+        };
+
+        for (; j <= jMax; ++j)
+        {
+            const GPtrDiff_t iDirectRowOffset =
+                iSrcOffset + static_cast<GPtrDiff_t>(j) * nSrcXSize;
+            const double dfWeight1 =
+                GetBilinearWeight(bYScaleBelow1 ? (j - dfDeltaY) * dfYScale
+                                                : j - dfDeltaY);
+
+            double dfAccumulatorRealLocal = 0.0;
+            double dfAccumulatorDensityLocal = 0.0;
+            double dfAccumulatorWeightLocal = 0.0;
+
+            for (int i = iMin; i <= iMax; ++i)
+            {
+                const double dfDensity =
+                    double(pafDensity[iDirectRowOffset + i]);
+                if (dfDensity < SRC_DENSITY_THRESHOLD_DOUBLE)
+                    continue;
+
+                double dfWeight2 = 0.0;
+                if (pabCalcX[i - iMin])
+                {
+                    dfWeight2 = padfWeightsX[i - iMin];
+                }
+                else
+                {
+                    padfWeightsX[i - iMin] = dfWeight2 =
+                        GetBilinearWeight(bXScaleBelow1
+                                              ? (i - dfDeltaX) * dfXScale
+                                              : i - dfDeltaX);
+                    pabCalcX[i - iMin] = true;
+                }
+
+                dfAccumulatorRealLocal +=
+                    pSrc[iDirectRowOffset + i] * dfWeight2;
+                dfAccumulatorDensityLocal += dfDensity * dfWeight2;
+                dfAccumulatorWeightLocal += dfWeight2;
+            }
+
+            dfAccumulatorReal += dfAccumulatorRealLocal * dfWeight1;
+            dfAccumulatorDensity += dfAccumulatorDensityLocal * dfWeight1;
+            dfAccumulatorWeight += dfAccumulatorWeightLocal * dfWeight1;
+        }
+
+        if (dfAccumulatorWeight < 0.000001 ||
+            dfAccumulatorDensity < 0.000001)
+        {
+            *pdfDensity = 0.0;
+            return false;
+        }
+
+        if (dfAccumulatorWeight < 0.99999 || dfAccumulatorWeight > 1.00001)
+        {
+            const double dfInvAcc = 1.0 / dfAccumulatorWeight;
+            *pdfReal = dfAccumulatorReal * dfInvAcc;
+            *pdfImag = 0.0;
+            *pdfDensity = dfAccumulatorDensity * dfInvAcc;
+        }
+        else
+        {
+            *pdfReal = dfAccumulatorReal;
+            *pdfImag = 0.0;
+            *pdfDensity = dfAccumulatorDensity;
+        }
+
+        return true;
+    }
+
     // Loop over pixel rows in the kernel.
     for (; j <= jMax; ++j)
     {
